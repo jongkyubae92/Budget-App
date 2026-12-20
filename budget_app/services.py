@@ -98,17 +98,21 @@ class LedgerService:
         self.transactions.add(tx)
         return tx
 
+    @staticmethod
+    def _not_found(tx_id: str) -> NotFoundError:
+        return NotFoundError(f"없는 데이터입니다: id={tx_id}", "python -m budget_app list 로 id 를 확인하세요.")
+
     def get_transaction(self, tx_id: str) -> Transaction:
         tx = self.transactions.get(tx_id.strip().upper())
         if tx is None:
-            raise NotFoundError(
-                f"없는 데이터입니다: id={tx_id}", "python -m budget_app list 로 id 를 확인하세요."
-            )
+            raise self._not_found(tx_id)
         return tx
 
     def update_transaction(self, tx_id: str, **changes: object) -> tuple[Transaction, Transaction]:
-        """바꿀 필드만 넘긴다. (None 인 값은 무시) -> (수정 전, 수정 후)"""
-        before = self.get_transaction(tx_id)
+        """바꿀 필드만 넘긴다. (None 인 값은 무시) -> (수정 전, 수정 후)
+
+        입력값을 먼저 검증한 뒤, 파일을 한 번만 읽으면서 찾기와 수정을 함께 처리한다.
+        """
         changes = {k: val for k, val in changes.items() if val is not None}
         if not changes:
             raise ValidationError(
@@ -116,13 +120,18 @@ class LedgerService:
             )
         if "category" in changes:
             changes["category"] = self.require_category(str(changes["category"]))
-        after = replace(before, **changes)  # type: ignore[arg-type]
-        self.transactions.update(after)
-        return before, after
+        result = self.transactions.update(
+            tx_id.strip().upper(), lambda tx: replace(tx, **changes)  # type: ignore[arg-type]
+        )
+        if result is None:
+            raise self._not_found(tx_id)
+        return result
 
     def delete_transaction(self, tx_id: str) -> Transaction:
-        tx = self.get_transaction(tx_id)
-        self.transactions.delete(tx.id)
+        """파일을 한 번만 읽으면서 찾기와 삭제를 함께 처리한다."""
+        tx = self.transactions.delete(tx_id.strip().upper())
+        if tx is None:
+            raise self._not_found(tx_id)
         return tx
 
     # ------------------------------------------------------------------ 조회

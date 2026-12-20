@@ -404,13 +404,13 @@ def cmd_update(args: argparse.Namespace, service: LedgerService) -> int:
 @log_execution
 @timed
 def cmd_delete(args: argparse.Namespace, service: LedgerService) -> int:
-    tx = service.get_transaction(args.tx_id)  # 없으면 NotFoundError
     if not args.yes and sys.stdin.isatty():
-        print(fmt.transaction_detail(tx))
+        # 확인 질문을 할 때만 미리 읽어서 보여 준다. (없으면 NotFoundError)
+        print(fmt.transaction_detail(service.get_transaction(args.tx_id)))
         if not confirm("이 거래를 삭제할까요?"):
             print("[취소] 삭제하지 않았습니다.")
             return 0
-    service.delete_transaction(tx.id)
+    tx = service.delete_transaction(args.tx_id)  # 없으면 NotFoundError
     print(f"[삭제 완료] id={tx.id}")
     return 0
 

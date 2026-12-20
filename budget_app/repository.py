@@ -41,11 +41,20 @@ DEFAULT_CATEGORIES: tuple[str, ...] = ("food", "transport", "rent", "salary", "s
 # ---------------------------------------------------------------------------
 # 공통 유틸: 원자적 쓰기
 # ---------------------------------------------------------------------------
-def atomic_write_lines(path: Path, lines: Iterable[str], encoding: str = "utf-8", newline: str | None = None) -> None:
+def atomic_write_lines(
+    path: Path,
+    lines: Iterable[str],
+    encoding: str = "utf-8",
+    newline: str | None = None,
+    commit_if: Callable[[], bool] | None = None,
+) -> bool:
     """lines 를 같은 폴더의 임시 파일에 쓴 뒤 os.replace 로 한 번에 교체한다.
 
     os.replace 는 같은 드라이브 안에서 원자적으로 동작하므로,
     다른 프로세스는 '이전 파일' 또는 '완성된 새 파일' 중 하나만 보게 된다.
+
+    commit_if 를 주면, 다 쓴 뒤 그 결과가 False 일 때 교체하지 않고 임시 파일만 버린다.
+    (예: 수정할 id 를 끝까지 못 찾은 경우) 교체했으면 True 를 돌려준다.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -55,7 +64,11 @@ def atomic_write_lines(path: Path, lines: Iterable[str], encoding: str = "utf-8"
                 tmp.write(line)
             tmp.flush()
             os.fsync(tmp.fileno())  # 디스크에 실제로 기록된 것을 보장
+        if commit_if is not None and not commit_if():
+            os.remove(tmp_name)  # 바뀐 것이 없으면 원본을 건드리지 않는다.
+            return False
         os.replace(tmp_name, path)
+        return True
     except BaseException:
         # 실패하면 임시 파일만 지우고 원본은 그대로 둔다.
         if os.path.exists(tmp_name):
@@ -116,13 +129,15 @@ class JsonlFile:
                 count += 1
         return count
 
-    def rewrite(self, records: Iterable[dict[str, Any]]) -> None:
-        """레코드 전체로 파일을 원자적으로 다시 쓴다.
+    def rewrite(self, records: Iterable[dict[str, Any]], commit_if: Callable[[], bool] | None = None) -> bool:
+        """레코드 전체로 파일을 원자적으로 다시 쓴다. 교체했으면 True.
 
         records 에 self.stream() 기반 제너레이터를 넘겨도 된다.
         (원본을 읽으면서 임시 파일에 쓰고, 다 읽은 뒤 교체하기 때문)
         """
-        atomic_write_lines(self.path, (json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+        return atomic_write_lines(
+            self.path, (json.dumps(r, ensure_ascii=False) + "\n" for r in records), commit_if=commit_if
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +190,8 @@ class TransactionRepository:
     def _rewrite_with(self, transform: Callable[[Transaction], Transaction | None]) -> int:
         """모든 거래에 transform 을 적용해 원자적으로 다시 쓴다.
 
+        파일은 '한 번만' 읽는다. 읽으면서 바로 임시 파일에 쓰고,
+        바뀐 거래가 하나도 없으면 교체하지 않고 임시 파일만 버린다.
         transform 이 None 을 돌려주면 그 거래는 삭제된다.
         바뀌거나 삭제된 건수를 돌려준다.
         """
@@ -189,20 +206,45 @@ class TransactionRepository:
                 if new_tx is not None:
                     yield new_tx.to_dict()
 
-        self.file.rewrite(records())
+        self.file.rewrite(records(), commit_if=lambda: changed > 0)
         return changed
 
-    def update(self, updated: Transaction) -> bool:
-        if self.get(updated.id) is None:
-            return False
-        self._rewrite_with(lambda tx: updated if tx.id == updated.id else tx)
-        return True
+    def update(
+        self, tx_id: str, change: Callable[[Transaction], Transaction]
+    ) -> tuple[Transaction, Transaction] | None:
+        """tx_id 거래에 change 를 적용한다. 파일은 한 번만 읽는다.
 
-    def delete(self, tx_id: str) -> bool:
-        if self.get(tx_id) is None:
-            return False
-        self._rewrite_with(lambda tx: None if tx.id == tx_id else tx)
-        return True
+        (수정 전, 수정 후) 를 돌려주고, 없는 id 면 파일을 건드리지 않고 None 을 돌려준다.
+        """
+        result: tuple[Transaction, Transaction] | None = None
+
+        def transform(tx: Transaction) -> Transaction:
+            nonlocal result
+            if tx.id != tx_id:
+                return tx
+            after = change(tx)
+            result = (tx, after)
+            return after
+
+        self._rewrite_with(transform)
+        return result
+
+    def delete(self, tx_id: str) -> Transaction | None:
+        """tx_id 거래를 삭제한다. 파일은 한 번만 읽는다.
+
+        삭제한 거래를 돌려주고, 없는 id 면 파일을 건드리지 않고 None 을 돌려준다.
+        """
+        deleted: Transaction | None = None
+
+        def transform(tx: Transaction) -> Transaction | None:
+            nonlocal deleted
+            if tx.id != tx_id:
+                return tx
+            deleted = tx
+            return None
+
+        self._rewrite_with(transform)
+        return deleted
 
     def count_by_category(self, name: str) -> int:
         return sum(1 for tx in self.iter_all() if tx.category == name)
